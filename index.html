@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>  
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Document</title>
+</head>     
+<body>
+<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Gesture - Module 1: Setup & Video Stream</title>
+        <!-- Tailwind Play CDN -->
+        <script src="https://cdn.tailwindcss.com"></script>
+        <!-- MediaPipe: Hands + utils -->
+        <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+        <!-- Tone.js -->
+        <script src="https://cdn.jsdelivr.net/npm/tone@latest/build/Tone.min.js"></script>
+    </head>
+    <body class="min-h-screen bg-gray-100 flex items-center justify-center p-6">
+        <main class="w-full max-w-4xl">
+            <section class="bg-white rounded-lg shadow p-6">
+                <header class="flex items-center justify-between mb-4">
+                    <h1 class="text-xl font-semibold">模块一：基础设置与视频流</h1>
+                    <button id="startBtn" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">开始</button>
+                </header>
+
+                <div class="md:flex md:space-x-6">
+                    <!-- Video + Canvas wrapper -->
+                    <div class="relative flex-1 bg-black rounded overflow-hidden mx-auto max-w-2xl" id="videoWrapper">
+                        <video id="video" autoplay playsinline muted class="w-full h-auto transform scale-x-[-1]"></video>
+                        <canvas id="overlay" class="absolute left-0 top-0 w-full h-full pointer-events-none"></canvas>
+                    </div>
+
+                    <!-- UI / Scales -->
+                    <aside class="mt-4 md:mt-0 w-full md:w-56">
+                        <div class="bg-gray-50 rounded p-4">
+                            <h2 class="font-medium mb-2">当前音阶</h2>
+                            <ul id="scaleList" class="grid grid-cols-4 gap-2">
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="C">C</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="D">D</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="E">E</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="F">F</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="G">G</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="A">A</li>
+                                <li class="note p-2 text-center rounded bg-white shadow" data-note="B">B</li>
+                            </ul>
+                            <p class="text-sm text-gray-500 mt-3">按下“开始”以激活摄像头与音频上下文。</p>
+                        </div>
+                    </aside>
+                </div>
+            </section>
+        </main>
+
+        <script>
+            const startBtn = document.getElementById('startBtn');
+            const video = document.getElementById('video');
+            const canvas = document.getElementById('overlay');
+            const ctx = canvas.getContext('2d');
+
+            let stream = null;
+            let synth = null;
+
+            async function startCameraAndAudio() {
+                try {
+                    startBtn.disabled = true;
+                    startBtn.textContent = '启动中...';
+
+                    // Resume Tone.js / Web Audio on user gesture
+                    if (window.Tone) {
+                        await Tone.start();
+                        console.log('Tone.js audio context started');
+                        // Initialize synth after audio context is started
+                        if (!synth) {
+                            synth = new Tone.Synth({
+                                oscillator: { type: 'sine' },
+                                envelope: { attack: 0.005, decay: 0.1, sustain: 0.5, release: 1 }
+                            }).toDestination();
+                            console.log('Synth initialized');
+                        }
+                    }
+
+                    stream = await navigator.mediaDevices.getUserMedia({ video: true });
+                    video.srcObject = stream;
+
+                    // Play the video (some browsers require explicit play after assigning srcObject)
+                    await video.play();
+
+                    video.addEventListener('loadedmetadata', () => {
+                        // Match canvas resolution to the actual video size
+                        canvas.width = video.videoWidth;
+                        canvas.height = video.videoHeight;
+
+                        // Ensure CSS size fills wrapper
+                        canvas.style.width = video.clientWidth + 'px';
+                        canvas.style.height = video.clientHeight + 'px';
+
+                        // Clear initial canvas
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                        console.log('Video metadata loaded:', canvas.width, canvas.height);
+                    }, { once: true });
+
+                    startBtn.textContent = '已开始';
+                } catch (err) {
+                    console.error('Error starting camera or audio:', err);
+                    alert('无法访问摄像头: ' + (err.message || err));
+                    startBtn.disabled = false;
+                    startBtn.textContent = '开始';
+                }
+            }
+
+            startBtn.addEventListener('click', startCameraAndAudio);
+            // ----- MediaPipe Hands + Pitch mapping (Module 2 & 3) -----
+            let hands = null;
+            let handsInitialized = false;
+            let processing = false;
+
+            // Pitch mapping & smoothing
+            const notes = ['C4', 'D4', 'E4', 'F4', 'G4', 'A4', 'B4'];
+            const numZones = notes.length;
+            const smoothingAlpha = 0.22; // EMA alpha (lower = smoother)
+            let smoothedY = null; // in pixels
+            let currentNote = null;
+
+            function mapYToNote(yPx) {
+                // yPx: vertical pixel coordinate (0 = top)
+                // top zone -> highest pitch (notes[numZones-1])
+                const h = canvas.height || 1;
+                const zoneHeight = h / numZones;
+                let zone = Math.floor(yPx / zoneHeight);
+                if (zone < 0) zone = 0;
+                if (zone >= numZones) zone = numZones - 1;
+                // invert: top -> highest index
+                const noteIndex = (numZones - 1) - zone;
+                return notes[noteIndex];
+            }
+
+            function highlightNoteUI(note) {
+                const items = document.querySelectorAll('#scaleList .note');
+                items.forEach((el) => {
+                    if (el.dataset.note === note.replace(/[0-9]/g, '')) {
+                        el.classList.add('bg-yellow-300', 'scale-105');
+                        el.classList.remove('bg-white');
+                    } else {
+                        el.classList.remove('bg-yellow-300', 'scale-105');
+                        el.classList.add('bg-white');
+                    }
+                });
+            }
+
+            function initHands() {
+                if (handsInitialized) return;
+
+                hands = new Hands({
+                    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+                });
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 1,
+                    minDetectionConfidence: 0.6,
+                    minTrackingConfidence: 0.5
+                });
+
+                hands.onResults(onResults);
+                handsInitialized = true;
+                console.log('MediaPipe Hands initialized');
+            }
+
+            async function tick() {
+                if (!processing) return;
+                try {
+                    if (video.readyState >= 2) {
+                        await hands.send({ image: video });
+                    }
+                } catch (err) {
+                    console.error('Error sending frame to MediaPipe:', err);
+                }
+                requestAnimationFrame(tick);
+            }
+
+            function onResults(results) {
+                // Clear overlay and prepare for drawing
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                    // no hands — clear selection and stop sound
+                    if (currentNote && synth) {
+                        try { synth.triggerRelease(); } catch (e) { console.warn(e); }
+                    }
+                    currentNote = null;
+                    highlightNoteUI('');
+                    return;
+                }
+
+                // Mirror drawing to match mirrored video element
+                ctx.save();
+                ctx.scale(-1, 1);
+                ctx.translate(-canvas.width, 0);
+
+                for (const landmarks of results.multiHandLandmarks) {
+                    // Draw connectors (skeleton)
+                    if (typeof drawConnectors === 'function' && typeof HAND_CONNECTIONS !== 'undefined') {
+                        drawConnectors(ctx, landmarks, HAND_CONNECTIONS, { color: '#00FF88', lineWidth: 2 });
+                    }
+
+                    // Draw landmarks (points)
+                    if (typeof drawLandmarks === 'function') {
+                        drawLandmarks(ctx, landmarks, { color: '#FF0066', lineWidth: 1 });
+                    }
+
+                    // Use index-fingertip (landmark 8) to map vertical position to note
+                    const idx8 = landmarks[8];
+                    if (idx8) {
+                        // MediaPipe landmarks are normalized [0..1] relative to image height
+                        const yPx = idx8.y * canvas.height;
+
+                        // Apply EMA smoothing
+                        if (smoothedY === null) smoothedY = yPx;
+                        smoothedY = smoothingAlpha * yPx + (1 - smoothingAlpha) * smoothedY;
+
+                        const mappedNote = mapYToNote(smoothedY);
+
+                        // Update UI only when note changes to reduce flicker
+                        if (mappedNote !== currentNote) {
+                            // stop previous note, start new one
+                            if (synth) {
+                                try {
+                                    if (currentNote) synth.triggerRelease();
+                                } catch (e) { console.warn(e); }
+                                try {
+                                    synth.triggerAttack(mappedNote);
+                                } catch (e) { console.warn('synth attack error', e); }
+                            }
+                            currentNote = mappedNote;
+                            highlightNoteUI(currentNote);
+                            console.log('Mapped note:', currentNote);
+                        }
+                    }
+                }
+
+                ctx.restore();
+            }
+
+            // Start MediaPipe processing after video metadata loaded
+            video.addEventListener('loadedmetadata', () => {
+                // Ensure canvas matches video
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
+                initHands();
+                processing = true;
+                requestAnimationFrame(tick);
+            });
+        </script>
+    </body>
+</html>
+</body>
+</html>
